@@ -431,6 +431,7 @@ pub const Engine = struct {
     guard_until_ms: u64,
     /// Set when we can no longer be sure where OS focus is; answered by focus_reported.
     focus_stale: bool,
+    mouse_warp_to: WindowId,
     /// Set by quit. A stopped engine ignores every event.
     stopped: bool,
     /// Between adoption begin and end. Frames are not sent meanwhile.
@@ -465,6 +466,7 @@ pub const Engine = struct {
         engine.shown_seq = 0;
         engine.slot_seq = 0;
         engine.focused_window = 0;
+        engine.mouse_warp_to = 0;
         engine.focused_monitor = 0;
         engine.recent_monitor = 0;
         engine.recent_workspace = 0;
@@ -509,6 +511,8 @@ pub const Engine = struct {
         if (engine.stopped) return engine.effects[0..0];
         const focus_before = engine.focused_window;
         const workspace_before = engine.workspace_current();
+        const follow_moves = engine.config.mouse_follows_focus and event == .command;
+        const focused_frame_before = if (follow_moves) engine.focused_target() else null;
         engine.stats.events += 1;
         switch (event) {
             .monitors_changed => |list| engine.on_monitors_changed(list),
@@ -532,6 +536,8 @@ pub const Engine = struct {
             .tick => engine.on_tick(),
         }
         engine.arrange();
+        if (follow_moves) engine.mouse_follow_move(focused_frame_before);
+        engine.mouse_warp_emit();
         if (engine.focus_stale) {
             engine.focus_stale = false;
             engine.emit(.query_focus);
@@ -1256,7 +1262,33 @@ pub const Engine = struct {
         const in_sync = engine.focused_window == window.id and
             engine.focus_pending_count == 0 and engine.os_focus == window.id;
         engine.focus_state_set(window);
-        if (!in_sync) engine.focus_emit(window);
+        if (in_sync) return;
+        engine.focus_emit(window);
+        if (engine.config.mouse_follows_focus) engine.mouse_warp_to = window.id;
+    }
+
+    fn focused_target(engine: *Engine) ?Rect {
+        const window = engine.window_find(engine.focused_window) orelse return null;
+        return engine.window_target(window);
+    }
+
+    fn mouse_follow_move(engine: *Engine, before: ?Rect) void {
+        const after = engine.focused_target() orelse return;
+        if (before) |frame| {
+            if (frame.eql(after)) return;
+        }
+        engine.mouse_warp_to = engine.focused_window;
+    }
+
+    fn mouse_warp_emit(engine: *Engine) void {
+        const id = engine.mouse_warp_to;
+        if (id == 0) return;
+        engine.mouse_warp_to = 0;
+        if (id != engine.focused_window) return;
+        const window = engine.window_find(id) orelse return;
+        if (!engine.workspace_visible(window.workspace)) return;
+        const target = engine.window_target(window) orelse return;
+        engine.emit(.{ .warp_mouse = target });
     }
 
     /// Asks the OS to focus the window and remembers the request until it is confirmed.

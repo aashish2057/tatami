@@ -262,6 +262,8 @@ pub const Simulator = struct {
     delivered: u64,
     frames_set: u64,
     settles: u64,
+    mouse_warps: u64,
+    mouse_warp_last: Rect,
 
     pub fn init(simulator: *Simulator, engine: *Engine, options: Options) void {
         simulator.options = options;
@@ -284,6 +286,8 @@ pub const Simulator = struct {
         simulator.delivered = 0;
         simulator.frames_set = 0;
         simulator.settles = 0;
+        simulator.mouse_warps = 0;
+        simulator.mouse_warp_last = Rect.zero;
         simulator.step(.{ .monitors_changed = simulator.monitors });
     }
 
@@ -417,7 +421,11 @@ pub const Simulator = struct {
                 .focus_window => |focus| simulator.perform_focus(focus.id),
                 .close_window => |close| simulator.window_close(close.id),
                 .query_focus => simulator.push(0, .{ .at_ms = 0, .seq = 0, .kind = .focus_report }),
-                .warp_mouse, .exec, .reload, .quit => {},
+                .warp_mouse => |area| {
+                    simulator.mouse_warps += 1;
+                    simulator.mouse_warp_last = area;
+                },
+                .exec, .reload, .quit => {},
             }
         }
         simulator.delivered += 1;

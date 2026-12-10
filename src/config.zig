@@ -183,6 +183,7 @@ const LineError = error{
     TooManyRules,
     BadGap,
     BadBorder,
+    BadMouse,
     BadRule,
     BadAction,
     BadMode,
@@ -199,6 +200,7 @@ pub const Config = struct {
     border_radius: i32,
     /// 0xAARRGGBB.
     border_color: u32,
+    mouse_follows_focus: bool,
     bindings: [bindings_max]Binding,
     bindings_count: u32,
     rules: [rules_max]Rule,
@@ -214,6 +216,7 @@ pub const Config = struct {
         config.border_width = 0;
         config.border_radius = 0;
         config.border_color = 0xff4c7899;
+        config.mouse_follows_focus = false;
         config.bindings_count = 0;
         config.rules_count = 0;
         config.strings = .{};
@@ -336,7 +339,18 @@ pub const Config = struct {
         if (std.mem.eql(u8, directive, "border")) return config.load_border(rest);
         if (std.mem.eql(u8, directive, "bind")) return config.load_binding(rest);
         if (std.mem.eql(u8, directive, "rule")) return config.load_rule(rest);
+        if (std.mem.eql(u8, directive, "mouse")) return config.load_mouse(rest);
         return error.UnknownDirective;
+    }
+
+    fn load_mouse(config: *Config, rest: []const u8) LineError!void {
+        if (std.mem.eql(u8, rest, "follows-focus")) {
+            config.mouse_follows_focus = true;
+        } else if (std.mem.eql(u8, rest, "stays")) {
+            config.mouse_follows_focus = false;
+        } else {
+            return error.BadMouse;
+        }
     }
 
     fn load_gap(config: *Config, rest: []const u8) LineError!void {
