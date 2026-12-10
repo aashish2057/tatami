@@ -104,6 +104,10 @@ fn client_failed(err: ipc.ClientError) c_int {
             std.debug.print("tatami: no reply within {d} ms\n", .{ipc.reply_timeout_ms});
             return 1;
         },
+        error.Dropped => {
+            std.debug.print("tatami: the manager closed the connection without a reply\n", .{});
+            return 1;
+        },
     }
 }
 

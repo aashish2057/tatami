@@ -31,6 +31,17 @@ const Follower = struct { fd: c_int, json: bool };
 var followers: [followers_max]Follower = undefined;
 var followers_count: u32 = 0;
 
+pub const pending_max: u32 = 16;
+const pending_wait_ms: u64 = 2000;
+const pending_poll_seconds: f64 = 0.005;
+const idle_seconds: f64 = 3.0e9;
+const Pending = struct { fd: c_int, deadline_ms: u64 };
+var pending: [pending_max]Pending = undefined;
+var pending_count: u32 = 0;
+var pending_timer: c.Ref = null;
+
+const Outcome = enum { answered, waiting, following };
+
 fn address() c.SockaddrUn {
     var result: c.SockaddrUn =
         .{ .len = @sizeOf(c.SockaddrUn), .family = @intCast(c.af_unix), .path = undefined };
@@ -73,6 +84,17 @@ pub fn server_open(on_request: Handler, on_quit: QuitHandler) void {
     // is gone, and the next manager would find one running and not start.
     _ = c.fcntl(listen_fd, c.f_setfd, c.fd_cloexec);
     listen_descriptor = watch(listen_fd, listen_ready);
+    pending_timer = c.CFRunLoopTimerCreate(
+        null,
+        c.CFAbsoluteTimeGetCurrent() + idle_seconds,
+        idle_seconds,
+        0,
+        0,
+        pending_poll,
+        null,
+    );
+    assert(pending_timer != null);
+    c.CFRunLoopAddTimer(c.CFRunLoopGetMain(), pending_timer, c.kCFRunLoopCommonModes);
     // Signals are turned into a byte on a pipe, so quitting runs on the run loop.
     const piped = c.pipe(&wake_fds);
     assert(piped == 0);
@@ -126,6 +148,8 @@ pub fn server_close() void {
     if (listen_fd < 0) return;
     for (followers[0..followers_count]) |follower| _ = c.close(follower.fd);
     followers_count = 0;
+    for (pending[0..pending_count]) |waiting| _ = c.close(waiting.fd);
+    pending_count = 0;
     _ = c.close(listen_fd);
     _ = c.unlink(@ptrCast(&socket_path));
     listen_fd = -1;
@@ -151,33 +175,68 @@ fn listen_ready(descriptor: c.Ref, types: c.CFOptionFlags, info: ?*anyopaque) ca
     while (served < 16) : (served += 1) {
         const peer = c.accept(listen_fd, null, null);
         if (peer < 0) break;
-        if (!serve(peer)) _ = c.close(peer);
+        _ = c.fcntl(peer, c.f_setfl, c.o_nonblock);
+        switch (serve(peer)) {
+            .answered => _ = c.close(peer),
+            .waiting => pending_add(peer),
+            .following => {},
+        }
     }
     c.CFFileDescriptorEnableCallBacks(descriptor, 1);
 }
 
-/// Answers one request. True when the connection stays open, as a follower.
-fn serve(peer: c_int) bool {
-    timeout_set(peer, 100);
+fn pending_add(peer: c_int) void {
+    if (pending_count == pending_max) {
+        _ = c.close(peer);
+        return;
+    }
+    pending[pending_count] = .{ .fd = peer, .deadline_ms = c.now_ms() + pending_wait_ms };
+    pending_count += 1;
+    c.CFRunLoopTimerSetNextFireDate(pending_timer, c.CFAbsoluteTimeGetCurrent() + pending_poll_seconds);
+}
+
+fn pending_poll(timer: c.Ref, info: ?*anyopaque) callconv(.c) void {
+    _ = info;
+    const now = c.now_ms();
+    var index: u32 = 0;
+    while (index < pending_count) {
+        const waiting = pending[index];
+        const outcome = serve(waiting.fd);
+        if (outcome == .waiting and now < waiting.deadline_ms) {
+            index += 1;
+            continue;
+        }
+        if (outcome != .following) _ = c.close(waiting.fd);
+        pending_count -= 1;
+        pending[index] = pending[pending_count];
+    }
+    const next = if (pending_count > 0) pending_poll_seconds else idle_seconds;
+    c.CFRunLoopTimerSetNextFireDate(timer, c.CFAbsoluteTimeGetCurrent() + next);
+}
+
+fn serve(peer: c_int) Outcome {
     var request: [request_max]u8 = undefined;
     const got = c.read(peer, &request, request.len);
-    if (got <= 0) return false;
+    if (got < 0 and c.__error().* == c.eagain) return .waiting;
+    if (got <= 0) return .answered;
     const text = request[0..@intCast(got)];
     if (follow_request(text)) |json| {
-        if (follower_add(peer, json)) return true;
+        if (follower_add(peer, json)) return .following;
         const refusal = "error: conflict: too many followers\n";
         _ = c.write(peer, refusal, refusal.len);
-        return false;
+        return .answered;
     }
+    _ = c.fcntl(peer, c.f_setfl, @as(c_int, 0));
+    timeout_set(peer, 100);
     var reply = stdx.Text.init(&reply_buffer);
     handler(text, &reply);
     var sent: usize = 0;
     while (sent < reply.len) {
         const wrote = c.write(peer, reply.buffer[sent..].ptr, reply.len - sent);
-        if (wrote <= 0) return false;
+        if (wrote <= 0) return .answered;
         sent += @intCast(wrote);
     }
-    return false;
+    return .answered;
 }
 
 /// Whether the request is 'events', and if so whether it asks for JSON.
@@ -221,7 +280,7 @@ pub fn publish(line: []const u8, json: []const u8) void {
     }
 }
 
-pub const ClientError = error{ NotRunning, Timeout };
+pub const ClientError = error{ NotRunning, Timeout, Dropped };
 
 /// Connects and sends one request. The caller reads the answer, each read bounded by
 /// timeout_ms, and closes the connection.
@@ -231,11 +290,13 @@ pub fn open(request: []const u8, timeout_ms: i32) ClientError!c_int {
     assert(fd >= 0);
     errdefer _ = c.close(fd);
     timeout_set(fd, reply_timeout_ms);
+    const no_signal: c_int = 1;
+    _ = c.setsockopt(fd, c.sol_socket, c.so_nosigpipe, &no_signal, @sizeOf(c_int));
     const where = address();
     if (c.connect(fd, &where, @sizeOf(c.SockaddrUn)) != 0) return error.NotRunning;
-    if (c.write(fd, request.ptr, request.len) != @as(isize, @intCast(request.len))) {
-        return error.Timeout;
-    }
+    const wrote = c.write(fd, request.ptr, request.len);
+    if (wrote < 0 and c.__error().* != c.eagain) return error.Dropped;
+    if (wrote != @as(isize, @intCast(request.len))) return error.Timeout;
     timeout_set(fd, timeout_ms);
     return fd;
 }
@@ -248,10 +309,11 @@ pub fn ask(request: []const u8) ClientError![]const u8 {
     var total: usize = 0;
     while (total < reply_buffer.len) {
         const got = c.read(fd, reply_buffer[total..].ptr, reply_buffer.len - total);
-        if (got < 0) return error.Timeout;
+        if (got < 0 and c.__error().* == c.eagain) return error.Timeout;
+        if (got < 0) return error.Dropped;
         if (got == 0) break;
         total += @intCast(got);
     }
-    if (total == 0) return error.Timeout;
+    if (total == 0) return error.Dropped;
     return reply_buffer[0..total];
 }
