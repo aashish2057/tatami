@@ -29,7 +29,7 @@ pub const WindowId = tree.WindowId;
 
 pub const windows_max: u32 = 256;
 pub const apps_max: u32 = 128;
-pub const workspaces_max: u32 = 16;
+pub const workspaces_max: u32 = config_module.workspaces_max;
 pub const monitors_max: u32 = 8;
 pub const effects_max: u32 = 1024;
 pub const focus_pending_max: u32 = 8;
@@ -491,7 +491,9 @@ pub const Engine = struct {
     /// Swaps in a new configuration. Existing windows keep their mode; rules only apply to
     /// windows that appear from now on.
     pub fn config_replace(engine: *Engine, config: *const Config) void {
+        const workspaces_fixed = engine.config.workspaces_fixed;
         engine.config = config.*;
+        engine.config.workspaces_fixed = workspaces_fixed;
         for (&engine.windows) |*window| {
             if (window.id != 0) window.rules_applied = std.math.maxInt(u64);
         }
@@ -828,7 +830,7 @@ pub const Engine = struct {
     fn workspace_left_on(engine: *const Engine, info: WindowInfo) ?u8 {
         if (!info.adopted or engine.monitors_count == 0) return null;
         const workspace = info.workspace orelse return null;
-        return if (workspace < workspaces_max) workspace else null;
+        return if (workspace < engine.config.workspaces_count()) workspace else null;
     }
 
     /// Takes over what the last window manager knew about the workspaces: the display of
@@ -842,7 +844,7 @@ pub const Engine = struct {
         engine.shown_seq += 1;
         var current: u8 = workspace_none;
         for (list) |memory| {
-            if (memory.workspace >= workspaces_max) continue;
+            if (memory.workspace >= engine.config.workspaces_count()) continue;
             const workspace = &engine.workspaces[memory.workspace];
             workspace.display = memory.display;
             workspace.shown_seq = if (memory.shown) engine.shown_seq else 0;
@@ -1146,8 +1148,9 @@ pub const Engine = struct {
         }
         var pass: u32 = 0;
         while (pass < 4) : (pass += 1) {
+            const end = if (pass < 3) engine.config.workspaces_count() else workspaces_max;
             var workspace: u8 = 0;
-            while (workspace < workspaces_max) : (workspace += 1) {
+            while (workspace < end) : (workspace += 1) {
                 if (engine.workspace_shown_anywhere(workspace)) continue;
                 const empty = engine.workspace_empty(workspace);
                 const own = engine.workspaces[workspace].display == display;
@@ -3387,14 +3390,15 @@ pub const Engine = struct {
 
     fn workspace_resolve(engine: *Engine, target: command.Target) ?u8 {
         const current = engine.workspace_current();
+        const count = engine.config.workspaces_count();
         switch (target) {
             .index => |number| {
-                if (number <= workspaces_max) return number - 1;
+                if (number <= count) return number - 1;
                 engine.fail("not-found: no workspace {d}", .{number});
                 return null;
             },
             .label => |label| {
-                for (&engine.workspaces, 0..) |*workspace, index| {
+                for (engine.workspaces[0..count], 0..) |*workspace, index| {
                     const same = stdx.eql_ignore_case(workspace.label.slice(), label.slice());
                     if (same) return @intCast(index);
                 }
@@ -3407,7 +3411,7 @@ pub const Engine = struct {
             },
             .new => {
                 var workspace: u8 = 0;
-                while (workspace < workspaces_max) : (workspace += 1) {
+                while (workspace < count) : (workspace += 1) {
                     const hidden = !engine.workspace_visible(workspace);
                     if (hidden and engine.workspace_empty(workspace)) return workspace;
                 }
@@ -3416,9 +3420,9 @@ pub const Engine = struct {
             .next, .prev => {
                 // Cycle through the workspaces that have windows, skipping other monitors'.
                 var step_index: u32 = 1;
-                while (step_index < workspaces_max) : (step_index += 1) {
-                    const offset = if (target == .next) step_index else workspaces_max - step_index;
-                    const workspace: u8 = @intCast((current + offset) % workspaces_max);
+                while (step_index < count) : (step_index += 1) {
+                    const offset = if (target == .next) step_index else count - step_index;
+                    const workspace: u8 = @intCast((current + offset) % count);
                     if (engine.workspace_visible(workspace)) continue;
                     // A hidden workspace of another monitor would show over there and take
                     // focus with it, and the way back would skip the one that was left.
@@ -3581,6 +3585,7 @@ pub const Engine = struct {
 
     /// Workspaces that are shown, hold windows or carry a label.
     fn workspace_listed(engine: *const Engine, workspace: u8) bool {
+        if (workspace < engine.config.workspaces_fixed) return true;
         if (engine.workspace_visible(workspace)) return true;
         if (engine.workspaces[workspace].label.len > 0) return true;
         return engine.workspace_windows(workspace) > 0;
@@ -3851,6 +3856,11 @@ pub const Engine = struct {
 
     fn verify_monitors(engine: *Engine) void {
         if (engine.monitors_count == 0) return;
+        if (engine.monitors_count <= engine.config.workspaces_count()) {
+            for (engine.monitors[0..engine.monitors_count]) |*monitor| {
+                assert(monitor.workspace < engine.config.workspaces_count());
+            }
+        }
         assert(engine.focused_monitor < engine.monitors_count);
         assert(engine.recent_monitor < engine.monitors_count);
         for (engine.monitors[0..engine.monitors_count], 0..) |*monitor, index| {

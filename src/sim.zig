@@ -1871,6 +1871,21 @@ test "simulation: a hundred seeds with faults" {
     }
 }
 
+test "simulation: with four fixed workspaces no window or display leaves them" {
+    var config: config_module.Config = undefined;
+    config.load_default();
+    config.workspaces_fixed = 4;
+    var seed: u64 = 1;
+    while (seed <= 100) : (seed += 1) {
+        test_engine.init(&config);
+        test_simulator.init(&test_engine, .{ .seed = seed, .faults = true });
+        test_simulator.run(600);
+        for (&test_engine.windows) |*window| {
+            if (window.id != 0) try std.testing.expect(window.workspace < 4);
+        }
+    }
+}
+
 test "simulation: the workload plays fullscreen, hidden applications and changing displays" {
     _ = run_seed(&test_engine, &test_simulator, 3, 5000, true);
     const coverage = test_simulator.coverage;

@@ -26,10 +26,14 @@ fn boot(extra_config: []const u8) *sim.Simulator {
     @memcpy(source[0..default.len], default);
     source[default.len] = '\n';
     @memcpy(source[default.len + 1 ..][0..extra_config.len], extra_config);
+    return boot_with(source[0 .. default.len + 1 + extra_config.len]);
+}
+
+fn boot_with(source: []const u8) *sim.Simulator {
     var config: config_module.Config = undefined;
     var buffer: [512]u8 = undefined;
     var diagnostics = stdx.Text.init(&buffer);
-    const ok = config.load(source[0 .. default.len + 1 + extra_config.len], &diagnostics);
+    const ok = config.load(source, &diagnostics);
     std.debug.assert(ok);
     engine.init(&config);
     simulator.init(&engine, .{ .seed = 1, .faults = false });
@@ -725,6 +729,36 @@ test "workspaces can be labelled and named in commands" {
     try testing.expectEqual(@as(u8, 2), engine.workspace_current());
     try testing.expectEqual(b, engine.focused_window);
     try testing.expect(std.mem.indexOf(u8, run(os, "query workspaces", .{}), "\tmail\n") != null);
+}
+
+test "a fixed number of workspaces are all listed and none past them can be reached" {
+    const os = boot_with("workspaces 4\nbind alt-1 : workspace 1\n");
+    const app = os.app_launch("Zed", "dev.zed.Zed");
+    _ = open(os, app, .{});
+    os.settle();
+    const listed =
+        "*1\tmonitor=1\tvisible\twindows=1\t-\n" ++
+        " 2\tmonitor=1\thidden\twindows=0\t-\n" ++
+        " 3\tmonitor=1\thidden\twindows=0\t-\n" ++
+        " 4\tmonitor=1\thidden\twindows=0\t-\n";
+    try testing.expectEqualStrings(listed, run(os, "query workspaces", .{}));
+    try expect_reply("error: not-found", run(os, "workspace 5", .{}));
+    try expect_reply("error: not-found", run(os, "send 5", .{}));
+    try testing.expectEqual(@as(u8, 0), engine.workspace_current());
+    os.command_run("workspace prev");
+    try testing.expectEqual(@as(u8, 0), engine.workspace_current());
+    os.command_run("workspace 4");
+    os.command_run("workspace new");
+    try testing.expectEqual(@as(u8, 1), engine.workspace_current());
+    os.command_run("workspace 4");
+    os.command_run("workspace next");
+    try testing.expectEqual(@as(u8, 0), engine.workspace_current());
+    var reloaded: config_module.Config = undefined;
+    var buffer: [512]u8 = undefined;
+    var diagnostics = stdx.Text.init(&buffer);
+    try testing.expect(reloaded.load("workspaces 8\nbind alt-8 : workspace 8\n", &diagnostics));
+    engine.config_replace(&reloaded);
+    try expect_reply("error: not-found", run(os, "workspace 8", .{}));
 }
 
 test "queries answer as lines or as JSON, and the tree carries a revision" {

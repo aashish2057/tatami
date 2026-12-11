@@ -10,6 +10,7 @@ const Command = command.Command;
 const Span = command.Span;
 
 pub const bindings_max = 192;
+pub const workspaces_max = 16;
 pub const rules_max = 64;
 pub const commands_per_binding_max = 4;
 pub const gap_max = 200;
@@ -184,6 +185,7 @@ const LineError = error{
     BadGap,
     BadBorder,
     BadMouse,
+    BadWorkspaces,
     BadRule,
     BadAction,
     BadMode,
@@ -201,6 +203,7 @@ pub const Config = struct {
     /// 0xAARRGGBB.
     border_color: u32,
     mouse_follows_focus: bool,
+    workspaces_fixed: u8,
     bindings: [bindings_max]Binding,
     bindings_count: u32,
     rules: [rules_max]Rule,
@@ -217,6 +220,7 @@ pub const Config = struct {
         config.border_radius = 0;
         config.border_color = 0xff4c7899;
         config.mouse_follows_focus = false;
+        config.workspaces_fixed = 0;
         config.bindings_count = 0;
         config.rules_count = 0;
         config.strings = .{};
@@ -317,6 +321,7 @@ pub const Config = struct {
             };
         }
         if (!config.modes_check(diagnostics)) ok = false;
+        if (!config.workspaces_check(diagnostics)) ok = false;
         assert(config.bindings_count <= bindings_max);
         assert(config.rules_count <= rules_max);
         assert(config.modes_count >= 1 and config.modes_count <= modes_max);
@@ -340,7 +345,53 @@ pub const Config = struct {
         if (std.mem.eql(u8, directive, "bind")) return config.load_binding(rest);
         if (std.mem.eql(u8, directive, "rule")) return config.load_rule(rest);
         if (std.mem.eql(u8, directive, "mouse")) return config.load_mouse(rest);
+        if (std.mem.eql(u8, directive, "workspaces")) return config.load_workspaces(rest);
         return error.UnknownDirective;
+    }
+
+    fn load_workspaces(config: *Config, rest: []const u8) LineError!void {
+        const value = stdx.parse_int(rest) orelse return error.BadWorkspaces;
+        if (value < 1 or value > workspaces_max) return error.BadWorkspaces;
+        config.workspaces_fixed = @intCast(value);
+    }
+
+    pub fn workspaces_count(config: *const Config) u8 {
+        return if (config.workspaces_fixed > 0) config.workspaces_fixed else workspaces_max;
+    }
+
+    fn workspaces_check(config: *const Config, diagnostics: *stdx.Text) bool {
+        const count = config.workspaces_count();
+        var ok = true;
+        for (config.rules[0..config.rules_count]) |rule| {
+            const workspace = switch (rule.action) {
+                .workspace => |index| index,
+                else => continue,
+            };
+            if (workspace < count) continue;
+            ok = false;
+            diagnostics.print("a rule sends windows to workspace {d}, past the last one, {d}\n", .{
+                workspace + 1, count,
+            });
+        }
+        for (config.bindings[0..config.bindings_count]) |*binding| {
+            for (binding.commands[0..binding.commands_count]) |cmd| {
+                const target = switch (cmd) {
+                    .workspace => |target| target,
+                    .send => |move| move.target,
+                    else => continue,
+                };
+                const number = switch (target) {
+                    .index => |number| number,
+                    else => continue,
+                };
+                if (number <= count) continue;
+                ok = false;
+                diagnostics.print("a binding names workspace {d}, past the last one, {d}: {s}\n", .{
+                    number, count, config.strings.get(binding.source),
+                });
+            }
+        }
+        return ok;
     }
 
     fn load_mouse(config: *Config, rest: []const u8) LineError!void {
@@ -543,7 +594,7 @@ fn parse_action(text: []const u8) LineError!RuleAction {
     if (std.mem.startsWith(u8, text, prefix)) {
         const value =
             stdx.parse_int(command.trim(text[prefix.len..])) orelse return error.BadAction;
-        if (value < 1 or value > 16) return error.BadAction;
+        if (value < 1 or value > workspaces_max) return error.BadAction;
         return .{ .workspace = @intCast(value - 1) };
     }
     return error.BadAction;
@@ -622,6 +673,38 @@ test "a bad file reports every bad line and loads nothing partially" {
     try testing.expect(std.mem.indexOf(u8, report, "line 7: BadAction") != null);
     try testing.expect(std.mem.indexOf(u8, report, "line 8") == null);
     try testing.expect(std.mem.indexOf(u8, report, "line 1:") == null);
+}
+
+test "a fixed number of workspaces leaves no rule or binding past the last one" {
+    var config: Config = undefined;
+    var buffer: [1024]u8 = undefined;
+    var diagnostics = stdx.Text.init(&buffer);
+    try testing.expect(config.load("bind alt-1 : workspace 1\n", &diagnostics));
+    try testing.expectEqual(@as(u8, 0), config.workspaces_fixed);
+    try testing.expectEqual(@as(u8, workspaces_max), config.workspaces_count());
+    const fixed =
+        \\workspaces 4
+        \\bind alt-4 : workspace 4
+        \\bind alt-shift-4 : send 4 --follow
+        \\rule app="Mail" : workspace 4
+    ;
+    try testing.expect(config.load(fixed, &diagnostics));
+    try testing.expectEqual(@as(u8, 4), config.workspaces_count());
+    const past =
+        \\workspaces 4
+        \\bind alt-5 : workspace 5
+        \\bind alt-shift-5 : send 5
+        \\rule app="Mail" : workspace 5
+    ;
+    try testing.expect(!config.load(past, &diagnostics));
+    const report = diagnostics.slice();
+    try testing.expect(std.mem.indexOf(u8, report, "a rule sends windows to workspace 5") != null);
+    try testing.expect(std.mem.indexOf(u8, report, "names workspace 5, past the last one, 4: workspace 5") != null);
+    try testing.expect(std.mem.indexOf(u8, report, "4: send 5") != null);
+    diagnostics = stdx.Text.init(&buffer);
+    try testing.expect(!config.load("workspaces 0\nbind alt-1 : focus west\n", &diagnostics));
+    try testing.expect(std.mem.indexOf(u8, diagnostics.slice(), "line 1: BadWorkspaces") != null);
+    try testing.expect(!config.load("workspaces 17\nbind alt-1 : focus west\n", &diagnostics));
 }
 
 test "the border of the focused window" {
